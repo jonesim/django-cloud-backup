@@ -31,7 +31,8 @@ class S3TrashTest(SimpleTestCase):
     def storage(self, versions, markers):
         storage = S3Storage.__new__(S3Storage)
         storage.bucket = 'b'
-        storage.s3 = MagicMock()
+        # one mock behind all three clients, so the asserts need not say which
+        storage.s3 = storage.transfer_s3 = storage.copy_s3 = MagicMock()
         storage.transfer_config = None
         storage.s3.get_paginator.return_value.paginate.return_value = [
             {'Versions': versions, 'DeleteMarkers': markers}]
