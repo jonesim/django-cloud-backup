@@ -2,11 +2,13 @@ import concurrent.futures
 import os
 import threading
 from datetime import datetime, timedelta, timezone
+from functools import cached_property
 from io import BytesIO
 
 import boto3
 import requests
 from boto3.s3.transfer import TransferConfig
+from botocore.config import Config
 from botocore.exceptions import ClientError
 
 from ..db_tiers import DEFAULT_EXPIRE_DAYS, DEFAULT_PURGE_DAYS
@@ -45,6 +47,30 @@ class S3Storage(BackupStorage):
     metadata_workers = 8
     # CopyObject's ceiling - above it the copy has to be done in parts
     copy_object_limit = 5 * 1024 * 1024 * 1024
+    # Three clients, because one timeout/retry budget cannot suit every call. Every
+    # attempt can wait out a whole timeout, so a call's worst case against an endpoint
+    # that accepts the connection and then never answers is about attempts x
+    # read_timeout, plus standard mode's jittered backoff (at most 20 s a wait).
+    # Attempts are totals, the first try included.
+    retry_mode = 'standard'
+    connect_timeout = 10
+    # self.s3 - heads, listings, deletes, retention. The web UI, the status check and
+    # storage_setup make only these calls, so they give up in ~3.5 minutes on a stalled
+    # endpoint (~35 s on an unreachable one) rather than hang a request for most of an
+    # hour. A backup that hits that is retried by the scheduled task (tasks.TRANSIENT_RETRY)
+    read_timeout = 60
+    max_attempts = 3
+    # self.transfer_s3 - uploads and downloads. botocore's default (legacy mode, 5
+    # attempts, at most ~15 s of backoff) gave up on a B2 connection reset partway
+    # through a dump's multipart upload; this rides out a few minutes of resets
+    # (ConnectionClosedError, EndpointConnectionError, timeouts). Backups only
+    transfer_max_attempts = 10
+    # self.copy_s3 - server-side copies. CopyObject only answers once the whole copy is
+    # done, and a dump of a few hundred MB can take over botocore's default 60 seconds -
+    # the retry that follows a timeout writes the same object again, an overwrite the
+    # version audit then has to explain. Few attempts, so a stall costs ~20 minutes
+    copy_read_timeout = 300
+    copy_max_attempts = 4
 
     def __init__(self, bucket, access_key_id=None, secret_key=None, endpoint_url=None,
                  region=None, b2=False, lock=None):
@@ -53,12 +79,29 @@ class S3Storage(BackupStorage):
             if region is None:
                 # https://s3.<region>.backblazeb2.com
                 region = endpoint_url.split('.')[1]
-        self.s3 = boto3.client('s3', aws_access_key_id=access_key_id, aws_secret_access_key=secret_key,
-                               endpoint_url=endpoint_url, region_name=region)
+        self.client_args = dict(aws_access_key_id=access_key_id, aws_secret_access_key=secret_key,
+                                endpoint_url=endpoint_url, region_name=region)
+        self.s3 = self.client(self.read_timeout, self.max_attempts)
         self.bucket = bucket
         self.lock = lock or {}
         self.lock_mode = self.lock.get('mode', 'COMPLIANCE')
         self.transfer_config = TransferConfig(multipart_threshold=64 * 1024 * 1024)
+
+    def client(self, read_timeout, attempts):
+        return boto3.client('s3', **self.client_args,
+                            config=Config(connect_timeout=self.connect_timeout, read_timeout=read_timeout,
+                                          # total, the first try included - botocore's
+                                          # 'max_attempts' key would count retries only
+                                          retries={'total_max_attempts': attempts, 'mode': self.retry_mode}))
+
+    # built on first use, so a page that only lists never creates them
+    @cached_property
+    def transfer_s3(self):
+        return self.client(self.read_timeout, self.transfer_max_attempts)
+
+    @cached_property
+    def copy_s3(self):
+        return self.client(self.copy_read_timeout, self.copy_max_attempts)
 
     def _lock_args(self, lock_days, lock_mode=None):
         """Object-lock parameters for an upload/copy - the bucket must have Object Lock
@@ -178,10 +221,10 @@ class S3Storage(BackupStorage):
         if head.get('ContentType'):
             extra_args['ContentType'] = head['ContentType']
         if head['ContentLength'] <= self.copy_object_limit:
-            self.s3.copy_object(Bucket=self.bucket, Key=key, CopySource=source,
-                                MetadataDirective='REPLACE', **extra_args)
+            self.copy_s3.copy_object(Bucket=self.bucket, Key=key, CopySource=source,
+                                     MetadataDirective='REPLACE', **extra_args)
         else:
-            self.s3.copy(source, self.bucket, key, ExtraArgs=extra_args, Config=self.transfer_config)
+            self.copy_s3.copy(source, self.bucket, key, ExtraArgs=extra_args, Config=self.transfer_config)
         restored = self.get_file(key)
         if restored['size'] != head['ContentLength']:
             raise IOError(f'Restored {key} is {restored["size"]} bytes, expected {head["ContentLength"]}')
@@ -227,16 +270,16 @@ class S3Storage(BackupStorage):
         key = f"{folder['id']}/{name}"
         extra_args = {'Metadata': {k: str(v) for k, v in metadata.items()}} if metadata else {}
         extra_args.update(self._lock_args(lock_days))
-        self.s3.upload_fileobj(stream, self.bucket, key, ExtraArgs=extra_args or None,
-                               Config=self.transfer_config)
+        self.transfer_s3.upload_fileobj(stream, self.bucket, key, ExtraArgs=extra_args or None,
+                                        Config=self.transfer_config)
         return self.get_file(key)
 
     def keep_version(self, stored_file, lock_days=None):
         # server-side managed copy (handles > 5GB multipart) - no data transfer or
         # delete permission needed, and the copy gets its own object lock
         version_key = self.version_name(stored_file['id'])
-        self.s3.copy({'Bucket': self.bucket, 'Key': stored_file['id']}, self.bucket, version_key,
-                     ExtraArgs=self._lock_args(lock_days) or None, Config=self.transfer_config)
+        self.copy_s3.copy({'Bucket': self.bucket, 'Key': stored_file['id']}, self.bucket, version_key,
+                          ExtraArgs=self._lock_args(lock_days) or None, Config=self.transfer_config)
         return version_key
 
     def copy_stored_file(self, stored_file, folder, name, extra_metadata=None, lock_days=None,
@@ -250,13 +293,13 @@ class S3Storage(BackupStorage):
         if head.get('ContentType'):
             extra_args['ContentType'] = head['ContentType']
         if head['ContentLength'] <= self.copy_object_limit:
-            self.s3.copy_object(Bucket=self.bucket, Key=key, CopySource=source,
-                                MetadataDirective='REPLACE', **extra_args)
+            self.copy_s3.copy_object(Bucket=self.bucket, Key=key, CopySource=source,
+                                     MetadataDirective='REPLACE', **extra_args)
         else:
             # the managed copy switches to a multipart copy, which starts from
             # CreateMultipartUpload and so takes the metadata from ExtraArgs - there is
             # no MetadataDirective on that path and nothing is inherited from the source
-            self.s3.copy(source, self.bucket, key, ExtraArgs=extra_args, Config=self.transfer_config)
+            self.copy_s3.copy(source, self.bucket, key, ExtraArgs=extra_args, Config=self.transfer_config)
         copied = self.get_file(key)
         if copied['size'] != head['ContentLength']:
             raise IOError(f'Copy of {stored_file["id"]} to {key} is {copied["size"]} bytes, '
@@ -310,12 +353,12 @@ class S3Storage(BackupStorage):
 
     def download(self, stored_file, local_folder=None):
         if local_folder:
-            self.s3.download_file(self.bucket, stored_file['id'],
-                                  os.path.join(local_folder, stored_file['name']),
-                                  Config=self.transfer_config)
+            self.transfer_s3.download_file(self.bucket, stored_file['id'],
+                                           os.path.join(local_folder, stored_file['name']),
+                                           Config=self.transfer_config)
             return stored_file['name']
         stream = BytesIO()
-        self.s3.download_fileobj(self.bucket, stored_file['id'], stream, Config=self.transfer_config)
+        self.transfer_s3.download_fileobj(self.bucket, stored_file['id'], stream, Config=self.transfer_config)
         stream.seek(0)
         return stream
 
@@ -419,11 +462,13 @@ class S3Storage(BackupStorage):
                 entries.append({'key': version['Key'], 'version_id': version.get('VersionId'),
                                 'modified': self.to_local_naive(version['LastModified']),
                                 'size': version.get('Size'), 'is_latest': version.get('IsLatest', False),
+                                'hash': (version.get('ETag') or '').strip('"') or None,
                                 'marker': False})
             for marker in page.get('DeleteMarkers', []):
                 entries.append({'key': marker['Key'], 'version_id': marker.get('VersionId'),
                                 'modified': self.to_local_naive(marker['LastModified']),
-                                'size': None, 'is_latest': marker.get('IsLatest', False), 'marker': True})
+                                'size': None, 'is_latest': marker.get('IsLatest', False), 'hash': None,
+                                'marker': True})
         return entries
 
     def versioned(self):

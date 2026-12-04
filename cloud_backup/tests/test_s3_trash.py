@@ -16,8 +16,9 @@ KEY = 'django_backup/db/hourly/2026/08/28/db_2026_08_28_07_50_02.dump'
 MONTHLY = 'django_backup/db/monthly/db_2026-07.dump'
 
 
-def version(key, version_id, when, latest=False, size=100):
-    return {'Key': key, 'VersionId': version_id, 'LastModified': when, 'Size': size, 'IsLatest': latest}
+def version(key, version_id, when, latest=False, size=100, etag='"abc"'):
+    return {'Key': key, 'VersionId': version_id, 'LastModified': when, 'Size': size, 'IsLatest': latest,
+            'ETag': etag}
 
 
 def marker(key, version_id, when, latest=True):
@@ -30,7 +31,8 @@ class S3TrashTest(SimpleTestCase):
     def storage(self, versions, markers):
         storage = S3Storage.__new__(S3Storage)
         storage.bucket = 'b'
-        storage.s3 = MagicMock()
+        # one mock behind all three clients, so the asserts need not say which
+        storage.s3 = storage.transfer_s3 = storage.copy_s3 = MagicMock()
         storage.transfer_config = None
         storage.s3.get_paginator.return_value.paginate.return_value = [
             {'Versions': versions, 'DeleteMarkers': markers}]
@@ -53,6 +55,13 @@ class S3TrashTest(SimpleTestCase):
         # hidden when its successor arrived - the start of the purge clock
         self.assertEqual(trash[0]['hidden'], S3Storage.to_local_naive(datetime.datetime(2026, 8, 28, 12, 0, tzinfo=UTC)))
         self.assertEqual(trash[1]['hidden'], S3Storage.to_local_naive(datetime.datetime(2026, 8, 28, 12, 1, tzinfo=UTC)))
+
+    def test_list_versions_carries_the_etag(self):
+        storage = self.storage(
+            [version(KEY, 'old', datetime.datetime(2026, 8, 28, 6, 50, tzinfo=UTC), etag='"e1"'),
+             version(KEY, 'new', datetime.datetime(2026, 8, 28, 6, 51, tzinfo=UTC), latest=True, etag='"e1"')],
+            [marker(MONTHLY, 'mk', datetime.datetime(2026, 8, 28, 12, 1, tzinfo=UTC))])
+        self.assertEqual([e['hash'] for e in storage.list_versions('django_backup/db/')], ['e1', 'e1', None])
 
     def test_nothing_hidden_on_an_unversioned_bucket(self):
         storage = self.storage([version(KEY, 'null', datetime.datetime(2026, 8, 28, 6, 50, tzinfo=UTC), latest=True)], [])

@@ -1,5 +1,7 @@
 import logging
+import socket
 
+import requests
 from celery import shared_task
 from django.db import connection, transaction
 
@@ -10,14 +12,50 @@ from .utils import allowed_to_restore, RESTORE_BLOCKED_MESSAGE
 
 logger = logging.getLogger(__name__)
 
+# Network failures that outlast the storage client's own retries. A scheduled backup that
+# hits one runs again from the start a few minutes later rather than leaving a gap until
+# the next slot; anything else (a pg_dump error, a bad credential) fails straight away.
+# The builtins are what Google Drive raises - googleapiclient runs on httplib2 over raw
+# sockets (ConnectionResetError, socket.timeout - not TimeoutError before Python 3.10);
+# requests' own errors are not builtin ConnectionErrors, so are listed separately
+TRANSIENT_ERRORS = (ConnectionError, TimeoutError, socket.timeout,
+                    requests.ConnectionError, requests.Timeout)
+try:
+    from httplib2 import ServerNotFoundError  # a DNS failure on the Google Drive path
 
-@shared_task
+    TRANSIENT_ERRORS += (ServerNotFoundError,)
+except ModuleNotFoundError:
+    pass
+try:
+    from botocore.exceptions import ConnectionError as BotoConnectionError, HTTPClientError
+
+    # ConnectionClosedError and ReadTimeoutError are HTTPClientErrors;
+    # EndpointConnectionError and ConnectTimeoutError are ConnectionErrors
+    TRANSIENT_ERRORS += (BotoConnectionError, HTTPClientError)
+except ModuleNotFoundError:  # no s3 extra
+    pass
+try:
+    from azure.core.exceptions import ServiceRequestError, ServiceResponseError
+
+    # the request could not be sent / the connection broke before the response came
+    TRANSIENT_ERRORS += (ServiceRequestError, ServiceResponseError)
+except ModuleNotFoundError:  # no azure extra
+    pass
+
+# Each retry dumps afresh under a new time-stamped name, so it is newer than the slot it
+# replaces and the status check grades it as that slot's run. Two retries 5 minutes apart
+# finish well before the next slot of a schedule that runs every hour or two. Only the
+# exhausted last attempt raises, so a blip that the retry gets past does not reach Sentry
+TRANSIENT_RETRY = dict(autoretry_for=TRANSIENT_ERRORS, max_retries=2, default_retry_delay=5 * 60)
+
+
+@shared_task(**TRANSIENT_RETRY)
 def backup(config=None):
     """Beat schedules can run several configs, e.g. kwargs={'config': 'staging'}"""
     Backup(config=config).backup_db_and_folders()
 
 
-@shared_task
+@shared_task(**TRANSIENT_RETRY)
 def backup_all_schemas(config=None):
     Backup(config=config).backup_db_and_folders(all_schemas=True)
 

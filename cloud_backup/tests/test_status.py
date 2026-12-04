@@ -241,10 +241,10 @@ def fake_backups(objects):
     return make
 
 
-def entry(key, modified, marker=False):
+def entry(key, modified, marker=False, size=1, file_hash=None):
     """A storage.list_versions() entry."""
-    return {'key': key, 'version_id': 'v', 'modified': modified, 'size': None if marker else 1, 'marker': marker,
-            'is_latest': False}
+    return {'key': key, 'version_id': 'v', 'modified': modified, 'size': None if marker else size, 'marker': marker,
+            'hash': None if marker else file_hash, 'is_latest': False}
 
 
 class VersionAuditTest(SimpleTestCase):
@@ -280,6 +280,16 @@ class VersionAuditTest(SimpleTestCase):
         entries = [entry(self.HOURLY, datetime.datetime(2026, 8, 10, 9, 50)),
                    entry(self.HOURLY, datetime.datetime(2026, 8, 10, 11, 0))]
         self.assertEqual([u['kind'] for u in audit_versions(entries, self.EXPIRE)[0]], ['overwritten'])
+
+    def test_overwrite_with_the_same_content_is_a_retried_copy(self):
+        # the copy answered after the client's timeout, so the client sent it again
+        def versions(*contents):
+            return [entry(self.HOURLY, datetime.datetime(2026, 8, 10, 9, 50 + i), size=size, file_hash=file_hash)
+                    for i, (size, file_hash) in enumerate(contents)]
+        self.assertEqual(audit_versions(versions((5, 'abc'), (5, 'abc')), self.EXPIRE), ([], 0))
+        for different in (versions((5, 'abc'), (5, 'abd')), versions((5, 'abc'), (6, 'abc')),
+                          versions((5, 'abc'), (5, 'abc'), (5, 'abd')), versions((5, None), (5, None))):
+            self.assertEqual([u['kind'] for u in audit_versions(different, self.EXPIRE)[0]], ['overwritten'])
 
     def test_lone_marker_dated_from_the_name(self):
         # the version is already purged, but the name says the dump was 2 days old when hidden
