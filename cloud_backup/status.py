@@ -285,13 +285,22 @@ def name_time(key):
     return datetime.datetime.fromisoformat(match.group('month') + '-01') if match else None
 
 
+def same_content(versions):
+    """Whether every version of a key is the same bytes - by size and the storage's
+    hash, so never true where the backend reports no hash."""
+    contents = {(v.get('size'), v.get('hash')) for v in versions}
+    return len(contents) == 1 and all(v.get('hash') for v in versions)
+
+
 def audit_versions(entries, expire_days):
     """(unexplained, explained): what the retention policy does not account for among a
     db folder's versions and delete markers. Dumps get unique names and are only ever
     hidden by expiry - the bucket's rule or the app's prune - once they are expire_days
     old, so a dump hidden younger than that, anything hidden in a tier that never
     expires, and a key holding two real versions (an overwrite) are someone else's
-    doing. Each finding is {'key', 'kind': 'hidden'|'overwritten'|'purged', 'at', 'age'}:
+    doing. The one overwrite that is ours is a copy the client retried after a timeout:
+    the same bytes written twice, so versions that all share a size and hash are not a
+    finding. Each finding is {'key', 'kind': 'hidden'|'overwritten'|'purged', 'at', 'age'}:
     'purged' is a young dump whose hidden version is already gone - evidence, no longer
     recoverable."""
     by_key = {}
@@ -301,7 +310,7 @@ def audit_versions(entries, expire_days):
     unexplained, explained = [], 0
     for key, group in by_key.items():
         versions = sorted(group['versions'], key=lambda v: v['modified'])
-        if len(versions) > 1:
+        if len(versions) > 1 and not same_content(versions):
             unexplained.append({'key': key, 'kind': 'overwritten', 'at': versions[-1]['modified'],
                                 'age': versions[-1]['modified'] - versions[0]['modified']})
         tier = tier_in_key(key)

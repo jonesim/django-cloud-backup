@@ -365,7 +365,9 @@ the name, date and size still look right, and the real version sits hidden under
 until the purge. So for tiered configs the status check also audits the bucket's
 versions: dumps get unique names and are only ever hidden by expiry once they are
 `expire_days` old, so a dump hidden younger than that, anything hidden under `monthly/`,
-or a key holding two real versions is someone else's doing. The `Version audit` row
+or a key holding two real versions is someone else's doing. Versions that are all the
+same size and hash are not counted: that is a server-side copy the client retried after
+a timeout, the same bytes written twice. The `Version audit` row
 names them, says whether they are `hidden` (still recoverable), `overwritten` or already
 `purged`, and gives the deadline the purge clock sets - run `backup_status` more often
 than `purge_days`.

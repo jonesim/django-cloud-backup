@@ -419,11 +419,13 @@ class S3Storage(BackupStorage):
                 entries.append({'key': version['Key'], 'version_id': version.get('VersionId'),
                                 'modified': self.to_local_naive(version['LastModified']),
                                 'size': version.get('Size'), 'is_latest': version.get('IsLatest', False),
+                                'hash': (version.get('ETag') or '').strip('"') or None,
                                 'marker': False})
             for marker in page.get('DeleteMarkers', []):
                 entries.append({'key': marker['Key'], 'version_id': marker.get('VersionId'),
                                 'modified': self.to_local_naive(marker['LastModified']),
-                                'size': None, 'is_latest': marker.get('IsLatest', False), 'marker': True})
+                                'size': None, 'is_latest': marker.get('IsLatest', False), 'hash': None,
+                                'marker': True})
         return entries
 
     def versioned(self):
