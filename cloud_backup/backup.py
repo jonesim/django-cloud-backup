@@ -31,6 +31,12 @@ class ChangedFilesError(Exception):
     the backup completed before this was raised."""
 
 
+class FailedFilesError(Exception):
+    """Files that could not be copied correctly from S3. The rest of the backup completed
+    before this was raised. In 'protect' mode the message also has any changed files, as
+    this is raised instead of ChangedFilesError when there are both."""
+
+
 class RestoreOnlyConfig(Exception):
     """A write was asked for against a config marked restore_only - the destination holds
     another machine's backups and this one only reads from it."""
@@ -109,6 +115,8 @@ class Backup:
     def _backup_db_and_folders(self, detail, schema, table, include_db, all_schemas, include_folders,
                                include_s3_folders, sub_folder, backup_dir):
         changed_files = []
+        failed_files = []
+        not_backed_up = ''
         sources = self.config.file_sources
         if backup_dir is not None and not 0 <= backup_dir < len(sources):
             # checked up front so an index into a config with no dirs at all is an
@@ -151,16 +159,26 @@ class Backup:
             for s3 in self.config.s3_dirs:
                 s3_backup.backup(settings.AWS_PRIVATE_STORAGE_BUCKET_NAME, *s3)
             changed_files += s3_backup.changed_files
+            failed_files = s3_backup.failed_files
 
+        if failed_files:
+            detail['failed_files'] = len(failed_files)
         if changed_files:
             detail['changed_files'] = len(changed_files)
             summary = ', '.join(changed_files[:5]) + ('...' if len(changed_files) > 5 else '')
             self.logger.warning(f'{len(changed_files)} source files changed since being backed up: {summary}')
             if self.config.changed_files == CHANGED_PROTECT:
-                # raised after everything else has completed so the db dump and all
-                # unchanged files are safely backed up before the run is marked failed
-                raise ChangedFilesError(f'{len(changed_files)} source files changed since being backed up '
-                                        f'and were NOT backed up: {summary}')
+                not_backed_up = (f'{len(changed_files)} source files changed since being backed up '
+                                 f'and were NOT backed up: {summary}')
+
+        # raised after everything else has completed so the db dump and all good files are
+        # safely backed up before the run is marked failed
+        if failed_files:
+            summary = ', '.join(failed_files[:5]) + ('...' if len(failed_files) > 5 else '')
+            raise FailedFilesError(f'{len(failed_files)} files could not be copied from S3: {summary}'
+                                   + (f'; {not_backed_up}' if not_backed_up else ''))
+        if not_backed_up:
+            raise ChangedFilesError(not_backed_up)
 
     def promote_db_tiers(self, as_of=None, days=None, resume=False, warn_empty=True, record=True):
         """Promote database dumps from the hourly tier into daily and monthly with
