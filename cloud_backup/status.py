@@ -524,7 +524,7 @@ def collect(names=None, now=None):
             'checks': checks}
 
 
-def get_backup_status(names=None, refresh=False):
+def cached_collect(names=None, refresh=False):
     """collect(), cached for CACHE_TIMEOUT so a monitor polling the endpoint does not
     list the destination every time."""
     key = f'{CACHE_KEY}:{",".join(names) if names else "*"}'
@@ -535,3 +535,31 @@ def get_backup_status(names=None, refresh=False):
     status = collect(names)
     cache.set(key, status, CACHE_TIMEOUT)
     return status
+
+
+def full_status(names=None, collector=collect):
+    """`collector(names)` plus the WAL archive rows (wal_status) when BACKUP_WAL is set.
+    'wal' in `names` selects those rows like a config name; they are included when no
+    names are given and left out when names are given without it. Asked for by name on a
+    server that does not archive, they are a MISSING row rather than nothing."""
+    from .wal_status import CONFIG_NAME, wal_options, with_wal_checks
+    if wal_options() is None:
+        return collector(names)
+    names = list(names) if names else None
+    configs = [n for n in names if n != CONFIG_NAME] if names else None
+    if names and not configs:
+        now = now_local()
+        status = {'generated': now.replace(microsecond=0).isoformat(), 'ok': True, 'problems': [],
+                  'buckets': {}, 'configs': {}, 'checks': []}
+    else:
+        status = collector(configs)
+    if names is None or CONFIG_NAME in names:
+        status = with_wal_checks(status, required=names is not None)
+    return status
+
+
+def get_backup_status(names=None, refresh=False):
+    """The status a monitor reads: collect() for each destination, cached for
+    CACHE_TIMEOUT, plus the WAL archive rows where BACKUP_WAL is set (read fresh - two
+    small queries and a small file)."""
+    return full_status(names, lambda configs: cached_collect(configs, refresh=refresh))

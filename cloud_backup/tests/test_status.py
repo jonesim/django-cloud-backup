@@ -335,7 +335,8 @@ class RunCheckTest(SimpleTestCase):
         self.assertEqual(row['now'], 'no run recorded in the last 90 days')
 
 
-@override_settings(USE_TZ=False, CELERY_BEAT_SCHEDULE=SCHEDULE, BACKUP_CONFIGS=CONFIGS, CACHES=LOCAL_CACHE)
+@override_settings(USE_TZ=False, CELERY_BEAT_SCHEDULE=SCHEDULE, BACKUP_CONFIGS=CONFIGS, CACHES=LOCAL_CACHE,
+                   BACKUP_WAL=None)   # the host project's WAL rows would query its database
 class CollectTest(SimpleTestCase):
 
     def collect(self, objects=HEALTHY_BUCKET, runs=None):
