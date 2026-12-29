@@ -914,6 +914,47 @@ is flagged, and with `BACKUP_DB_TIERS` the daily and monthly copies must be ther
 `promotion_deadline`. The defaults are in `cloud_backup.config.DEFAULT_STATUS`; override
 them for every config with `BACKUP_STATUS = {...}` or per config with a `'status': {...}` key.
 
+### Postgres WAL archiving
+
+Dumps are one half of a Postgres backup; continuous WAL archiving (`archive_mode=on` with
+pgBackRest, WAL-G or Barman as `archive_command`) is the other, and the one that fails
+silently: Postgres keeps every WAL file it could not send and retries, so nothing errors
+until the disk fills. Set `BACKUP_WAL` and the status check adds rows for it:
+
+    BACKUP_WAL = {
+        'status_file': '/pgbackrest-status/info.json',  # pgBackRest only; omit for archiver rows only
+        'repository': 'my-wal-bucket',                  # shown as the destination
+    }
+
+    OK       WAL archive: waiting to upload   none; last WAL sent Tue 15 Dec 14:19 (40 s ago)  [oldest waiting > 10 min]
+    OK       WAL archive: archive_command     succeeding (0 failures since the statistics were reset)  [last attempt failed]
+    OK       WAL archive: last full backup    20261213-013001F Sun 13 Dec 01:41 (2 days ago), 1.5 GiB  [older than 8 days]
+    OK       WAL archive: last backup         diff 20261213-013001F_20261215-013002D Tue 15 Dec 01:33 (12 h ago), 41.2 MiB  [older than 30 h]
+    OK       WAL archive: recovery window     any time since Sun 13 Dec 01:41 (2 days ago); WAL up to 0000000100000000000000A3  [repository not ok or no WAL]
+
+The first two come from Postgres (`pg_stat_archiver` and `pg_ls_archive_statusdir()`) and
+work with any archiver; the database user needs to be a superuser, or to have
+`pg_monitor` and EXECUTE on `pg_ls_archive_statusdir`. The other three are pgBackRest's
+view of its repository. That is normally readable only where pgBackRest runs, so have
+that side write it to a file the Django host can read - every few minutes and after
+each backup:
+
+    pgbackrest --stanza=main info --output=json > /pgbackrest-status/info.json.tmp \
+        && mv /pgbackrest-status/info.json.tmp /pgbackrest-status/info.json
+
+A status file older than `status_file_max_minutes` is itself a STALE row: whatever
+writes it has stopped. No rows appear where `archive_mode` is `off`, so one settings
+file can serve servers that archive and servers that do not (which need none of the
+privileges above). Other keys, with their
+defaults: `database` (`'default'`, the connection alias of the archived cluster),
+`waiting_minutes` (10 - keep it well above `archive_timeout`), `full_max_days` (8),
+`backup_max_hours` (30), `status_file_max_minutes` (30). The rows are read fresh on each
+request (two small queries and a small file), not from the five-minute cache, and sit
+under `configs['wal']` in the json; `?config=wal` / `--config wal` selects them alone. Asked
+for by name like that, a server with `archive_mode` off gets a MISSING row instead of
+passing with nothing checked. `wal` therefore cannot also be the name of a
+`BACKUP_CONFIGS` entry while `BACKUP_WAL` is set.
+
 ## Migrating from django-gdrive-backup
 
 This package was previously published as `django-gdrive-backup`. The rename is a breaking
