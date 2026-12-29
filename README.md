@@ -847,7 +847,16 @@ settings.py
             S3_BACKUP_DIRS = [('S3-source-folder1', 'google-drive-folder1'),
                               ('S3-source-folder2', 'google-drive-folder2')
             ]
-            
+
+Each file is checked against its S3 checksum as it is read, and its copy must be the right size. A file that
+fails is logged and left out, the others are still backed up, and the run ends with `FailedFilesError`.
+
+**Copies made by 0.1.3 or earlier can be damaged.** The end of a file read in more than one piece was replaced
+with the start of it, with no error: usually the last few KB, or with encryption on, files over 1 MiB, which
+then can't be decrypted. Upgrading doesn't repair them, because they are still recorded as backed up: delete the
+copies (not the originals) and run `python manage.py backup_website --s3_folders_only`. Database dumps, local
+folders and Azure folders are not affected.
+
 ## Configure cleaning of old datatabase backups
 
 settings.py
