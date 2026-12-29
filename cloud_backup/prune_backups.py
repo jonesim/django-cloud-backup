@@ -35,7 +35,8 @@ class PruneBackups:
     def keep_monthly_backups(self, period, number):
         period_dict = {}
         for b in self.backup_dict:
-            period_dict.setdefault(int(int(b.strftime('%Y%m')) / period), []).append(b)
+            month_index = b.year * 12 + b.month - 1
+            period_dict.setdefault(month_index // period, []).append(b)
         for k in sorted(period_dict.keys(), reverse=True):
             self.keep.append(max(period_dict[k]))
             number -= 1
