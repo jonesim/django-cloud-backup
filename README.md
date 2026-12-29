@@ -849,7 +849,10 @@ settings.py
             ]
 
 Each file is checked against its S3 checksum as it is read, and its copy must be the right size. A file that
-fails is logged and left out, the others are still backed up, and the run ends with `FailedFilesError`.
+fails is logged and left out, the others are still backed up, and the run ends with `FailedFilesError` (which
+also lists any changed files in `'protect'` mode). A copy of the wrong size that couldn't be deleted is replaced
+on the next run. With `BACKUP_CHANGED_FILES = 'history'` a changed file is downloaded twice: once to check it
+before the previous version is kept, then again to copy it.
 
 **Copies made by 0.1.3 or earlier can be damaged.** The end of a file read in more than one piece was replaced
 with the start of it, with no error: usually the last few KB, or with encryption on, files over 1 MiB, which

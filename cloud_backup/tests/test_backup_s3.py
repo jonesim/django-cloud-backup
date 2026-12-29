@@ -4,9 +4,11 @@ import os
 import tempfile
 import unittest
 from types import SimpleNamespace
+from unittest.mock import PropertyMock, patch
 
 from django.test import SimpleTestCase, override_settings
 
+from ..backup import Backup, ChangedFilesError, FailedFilesError
 from ..config import BackupConfig
 from ..encryption import CHUNK_SIZE, EncryptingReader, decrypt_in_place, encrypted_size
 
@@ -14,6 +16,11 @@ try:
     from .. import backup_s3
 except ImportError:
     backup_s3 = None
+
+try:
+    from googleapiclient.http import _StreamSlice
+except ImportError:
+    _StreamSlice = None
 
 KEY = b'k' * 32
 
@@ -48,6 +55,7 @@ class FakeStorage:
 
     def __init__(self, lose=0):
         self.files = {}
+        self.kept = []
         self.lose = lose
 
     def ensure_folder(self, path, parent=None):
@@ -66,9 +74,12 @@ class FakeStorage:
         data = read_in_blocks(stream, 8192)
         data = data[:len(data) - self.lose]
         key = f"{folder['id'].rstrip('/')}/{name}"
-        self.files[key] = {'id': key, 'size': len(data), 'hash': hashlib.md5(data).hexdigest(),
+        self.files[key] = {'id': key, 'name': name, 'size': len(data), 'hash': hashlib.md5(data).hexdigest(),
                            'metadata': metadata, 'data': data}
         return self.files[key]
+
+    def keep_version(self, stored_file, lock_days=None):
+        self.kept.append(stored_file['data'])
 
     def delete(self, file_id):
         del self.files[file_id]
@@ -114,6 +125,14 @@ class S3FileTest(SimpleTestCase):
                     with open(filename, 'rb') as f:
                         self.assertEqual(f.read(), data)
 
+    @unittest.skipIf(_StreamSlice is None, 'googleapiclient is not installed')
+    def test_google_drive_upload_in_chunks(self):
+        # each chunk but the last ends with a read of 0 bytes
+        data = os.urandom(50000)
+        stream, chunk = backup_s3.S3File(FakeS3Object(data)), 20000
+        sent = [read_in_blocks(_StreamSlice(stream, start, chunk), 8192) for start in range(0, len(data), chunk)]
+        self.assertEqual(b''.join(sent), data)
+
     def test_a_retried_upload_is_checked_from_the_start_again(self):
         data = os.urandom(20000)
         stream = backup_s3.S3File(FakeS3Object(data))
@@ -145,8 +164,8 @@ class S3FileTest(SimpleTestCase):
 @override_settings(BACKUP_CONFIGS={}, BACKUP_ENCRYPTION=None, BACKUP_STORAGE=None, BACKUP_DB_TIERS=False)
 class BackupS3Test(SimpleTestCase):
 
-    def backup(self, objects, storage=None, key=None):
-        config = BackupConfig(config={'storage': {'backend': 'gdrive', 'root': 'root'}})
+    def backup(self, objects, storage=None, key=None, mode='overwrite'):
+        config = BackupConfig(config={'storage': {'backend': 'gdrive', 'root': 'root'}, 'changed_files': mode})
         backup = backup_s3.BackupS3.__new__(backup_s3.BackupS3)
         super(backup_s3.BackupS3, backup).__init__(storage or FakeStorage(), 'root', Log(), config=config)
         backup.encryption_key = key
@@ -183,6 +202,42 @@ class BackupS3Test(SimpleTestCase):
                 self.assertEqual(backup.storage.files, {})
                 self.assertEqual(backup.failed_files, ['photos/a.jpg'])
 
+    def test_an_incomplete_copy_that_cannot_be_deleted_is_replaced(self):
+        data = os.urandom(20000)
+        for key in (None, KEY):
+            for mode in ('overwrite', 'protect', 'history'):
+                with self.subTest(encrypted=bool(key), mode=mode):
+                    storage = FakeStorage(lose=1)
+                    with patch.object(storage, 'delete', side_effect=PermissionError):
+                        first = self.backup([FakeS3Object(data)], storage=storage, key=key, mode=mode)
+                    self.assertEqual((first.failed_files, len(storage.files)), (['photos/a.jpg'], 1))
+                    storage.lose = 0
+                    second = self.backup([FakeS3Object(data)], storage=storage, key=key, mode=mode)
+                    self.assertEqual((second.failed_files, second.changed_files), ([], []))
+                    size = encrypted_size(len(data)) if key else len(data)
+                    self.assertEqual([f['size'] for f in storage.files.values()], [size])
+
+    def test_a_good_copy_is_not_uploaded_again(self):
+        # whichever way it was stored: turning encryption on does not re-send everything
+        data = os.urandom(CHUNK_SIZE + 5)
+        for stored_key, key in ((None, None), (KEY, KEY), (None, KEY), (KEY, None)):
+            with self.subTest(stored=bool(stored_key), now=bool(key)):
+                storage = self.backup([FakeS3Object(data)], key=stored_key).storage
+                with patch.object(storage, 'upload') as upload:
+                    self.backup([FakeS3Object(data)], storage=storage, key=key)
+                upload.assert_not_called()
+
+    def test_history_keeps_a_version_only_once_the_new_file_can_be_read(self):
+        new = os.urandom(20000)
+        storage = self.backup([FakeS3Object(b'old')]).storage
+        for _ in range(3):
+            backup = self.backup([FakeS3Object(new, served=new[::-1])], storage=storage, mode='history')
+            self.assertEqual((backup.failed_files, storage.kept), (['photos/a.jpg'], []))
+        backup = self.backup([FakeS3Object(new)], storage=storage, mode='history')
+        self.assertEqual((backup.failed_files, backup.changed_files), ([], ['photos/a.jpg']))
+        self.assertEqual(storage.kept, [b'old'])
+        self.assertEqual([f['data'] for f in storage.files.values()], [new])
+
     def test_an_error_that_is_not_about_the_file_stops_the_run(self):
         storage = FakeStorage()
 
@@ -191,3 +246,34 @@ class BackupS3Test(SimpleTestCase):
         storage.upload = upload
         with self.assertRaises(ConnectionResetError):
             self.backup([FakeS3Object(b'abc')], storage=storage)
+
+
+@unittest.skipIf(backup_s3 is None, 'boto3 is not installed')
+@override_settings(BACKUP_CONFIGS={}, BACKUP_ENCRYPTION=None, BACKUP_STORAGE=None, BACKUP_DB_TIERS=False,
+                   AWS_ACCESS_KEY_ID='', AWS_SECRET_ACCESS_KEY='', AWS_PRIVATE_STORAGE_BUCKET_NAME='bucket')
+class RunErrorTest(SimpleTestCase):
+    """Which error a run ends with."""
+
+    def run_backup(self, changed, failed, mode='protect'):
+        backup = Backup.__new__(Backup)
+        backup.logger = Log()
+        backup.config = SimpleNamespace(name='default', root='root', include_db=False, file_sources=[],
+                                        s3_dirs=[('photos', 'media')], changed_files=mode)
+        s3 = SimpleNamespace(backup=lambda *args: None, changed_files=changed, failed_files=failed)
+        with patch('cloud_backup.backup.BackupS3', return_value=s3), \
+                patch.object(Backup, 'storage', new_callable=PropertyMock):
+            backup._backup_db_and_folders({}, 'public', None, False, False, False, True, None, None)
+
+    def test_failed_files_are_not_hidden_by_changed_ones(self):
+        with self.assertRaises(FailedFilesError) as e:
+            self.run_backup(['changed.jpg'], ['failed.jpg'])
+        self.assertIn('failed.jpg', str(e.exception))
+        self.assertIn('changed.jpg', str(e.exception))
+
+    def test_one_or_the_other(self):
+        with self.assertRaises(ChangedFilesError):
+            self.run_backup(['changed.jpg'], [])
+        with self.assertRaises(FailedFilesError) as e:
+            self.run_backup(['changed.jpg'], ['failed.jpg'], mode='history')
+        self.assertNotIn('changed.jpg', str(e.exception))
+        self.run_backup(['changed.jpg'], [], mode='history')

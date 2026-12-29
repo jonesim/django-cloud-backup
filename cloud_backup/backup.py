@@ -33,7 +33,8 @@ class ChangedFilesError(Exception):
 
 class FailedFilesError(Exception):
     """Files that could not be copied correctly from S3. The rest of the backup completed
-    before this was raised."""
+    before this was raised. In 'protect' mode the message also has any changed files, as
+    this is raised instead of ChangedFilesError when there are both."""
 
 
 class RestoreOnlyConfig(Exception):
@@ -115,6 +116,7 @@ class Backup:
                                include_s3_folders, sub_folder, backup_dir):
         changed_files = []
         failed_files = []
+        not_backed_up = ''
         sources = self.config.file_sources
         if backup_dir is not None and not 0 <= backup_dir < len(sources):
             # checked up front so an index into a config with no dirs at all is an
@@ -166,14 +168,17 @@ class Backup:
             summary = ', '.join(changed_files[:5]) + ('...' if len(changed_files) > 5 else '')
             self.logger.warning(f'{len(changed_files)} source files changed since being backed up: {summary}')
             if self.config.changed_files == CHANGED_PROTECT:
-                # raised after everything else has completed so the db dump and all
-                # unchanged files are safely backed up before the run is marked failed
-                raise ChangedFilesError(f'{len(changed_files)} source files changed since being backed up '
-                                        f'and were NOT backed up: {summary}')
+                not_backed_up = (f'{len(changed_files)} source files changed since being backed up '
+                                 f'and were NOT backed up: {summary}')
 
+        # raised after everything else has completed so the db dump and all good files are
+        # safely backed up before the run is marked failed
         if failed_files:
             summary = ', '.join(failed_files[:5]) + ('...' if len(failed_files) > 5 else '')
-            raise FailedFilesError(f'{len(failed_files)} files could not be copied from S3: {summary}')
+            raise FailedFilesError(f'{len(failed_files)} files could not be copied from S3: {summary}'
+                                   + (f'; {not_backed_up}' if not_backed_up else ''))
+        if not_backed_up:
+            raise ChangedFilesError(not_backed_up)
 
     def promote_db_tiers(self, as_of=None, days=None, resume=False, warn_empty=True, record=True):
         """Promote database dumps from the hourly tier into daily and monthly with

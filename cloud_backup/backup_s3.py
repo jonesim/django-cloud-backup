@@ -2,7 +2,9 @@ import io
 import boto3
 import hashlib
 from .base_backup import BaseBackup, CHANGED_HISTORY, CHANGED_PROTECT
-from .encryption import EncryptingReader
+from .encryption import EncryptingReader, encrypted_size
+
+VERIFY_BLOCK = 8 * 1024 * 1024
 
 
 class S3ReadError(Exception):
@@ -56,7 +58,9 @@ class S3File(io.RawIOBase):
         return True
 
     def read(self, size=-1):
-        if self.position >= self.size:
+        # googleapiclient reads 0 bytes at the end of each chunk it uploads, and there is no
+        # such thing as an empty range
+        if size == 0 or self.position >= self.size:
             return b''
         start = self.position
         end = self.size if size is None or size < 0 else min(start + size, self.size)
@@ -82,6 +86,13 @@ class S3File(io.RawIOBase):
         expected = self.expected_md5()
         if self.hashed == self.size and expected and self.md5.hexdigest() != expected:
             self.fail('the contents do not match its checksum')
+
+    def verify(self):
+        """Read the whole file, raising S3ReadError if it is not what S3 has stored."""
+        self.seek(0)
+        while self.read(VERIFY_BLOCK):
+            pass
+        self.seek(0)
 
     def expected_md5(self):
         """The ETag, or None when it is not an md5: multipart uploads, and files encrypted
@@ -121,9 +132,10 @@ class BackupFolders:
             'folder': self.backup.storage.ensure_folder(folder, parent=self.folders['/']['folder']),
         }
 
-    def file_status(self, folder, file, file_hash):
+    def file_status(self, folder, file, file_hash, size):
         """'match' - already backed up, 'new' - not in the backup, 'changed' - backed
-        up with different contents"""
+        up with different contents, 'incomplete' - backed up, but the copy is the wrong
+        size and could not be deleted at the time"""
         if file == '':
             return 'match'
         if folder not in self.folders:
@@ -131,7 +143,10 @@ class BackupFolders:
         existing = self.folders[folder]['files'].get(file)
         if not existing:
             return 'new'
-        return 'match' if file_hash in [BackupS3.get_etag(f) for f in existing] else 'changed'
+        copies = [f for f in existing if BackupS3.get_etag(f) == file_hash]
+        if not copies:
+            return 'changed'
+        return 'match' if any(f['size'] == BackupS3.stored_size(f, size) for f in copies) else 'incomplete'
 
     def existing_file(self, folder, file):
         return self.folders[folder]['files'][file][0]
@@ -158,6 +173,11 @@ class BackupS3(BaseBackup):
         # S3-compatible destinations return metadata keys lower-cased
         return metadata.get('ETag', metadata.get('etag'))
 
+    @staticmethod
+    def stored_size(f, source_size):
+        """The size a copy of a source file should be, by whether that copy is encrypted"""
+        return encrypted_size(source_size) if f.get('metadata', {}).get('encrypted') == '1' else source_size
+
     def backup(self, bucket_name, prefix, destination):
         """ Backup from a S3 prefix (folder) to the backup storage
         :param bucket_name:
@@ -175,19 +195,17 @@ class BackupS3(BaseBackup):
             path = f.key[len(prefix) + 1:-1*(len(filename) + 1)]
             if path == '':
                 path = '/'
-            status = folders.file_status(path, filename, f.e_tag)
+            status = folders.file_status(path, filename, f.e_tag, f.size)
             if status == 'match':
                 self.logger.info(f'found {f.key}')
                 continue
-            if status == 'changed':
-                if mode == CHANGED_PROTECT:
-                    self.changed_files.append(f.key)
-                    self.logger.warning(f'NOT backing up {f.key} - it no longer matches its existing backup')
-                    continue
-                if mode == CHANGED_HISTORY:
-                    self.changed_files.append(f.key)
-                    self.logger.warning(f'{f.key} changed - keeping the previous backup version')
-                    self.storage.keep_version(folders.existing_file(path, filename), lock_days=lock_days)
+            if status == 'changed' and mode == CHANGED_PROTECT:
+                self.changed_files.append(f.key)
+                self.logger.warning(f'NOT backing up {f.key} - it no longer matches its existing backup')
+                continue
+            if status == 'incomplete':
+                # replaced in every mode: it is not a backup of anything
+                self.logger.warning(f'The copy of {f.key} is incomplete - replacing it')
             self.logger.info(f'Backing up {f.key}')
             source = s3_file = S3File(self.s3.Object(bucket_name, f.key))
             stored_size = source.size
@@ -199,6 +217,13 @@ class BackupS3(BaseBackup):
                 stored_size = s3_file.total_size
                 metadata['encrypted'] = '1'
             try:
+                if status == 'changed' and mode == CHANGED_HISTORY:
+                    # read it through first: a source that can't be read would otherwise
+                    # have another version of the same old copy kept on every run
+                    source.verify()
+                    self.changed_files.append(f.key)
+                    self.logger.warning(f'{f.key} changed - keeping the previous backup version')
+                    self.storage.keep_version(folders.existing_file(path, filename), lock_days=lock_days)
                 stored_file = self.storage.upload(folders.parent(path), filename, s3_file,
                                                   metadata=metadata, lock_days=lock_days)
                 self.check_size(stored_file, stored_size)
@@ -214,7 +239,7 @@ class BackupS3(BaseBackup):
         if int(stored_file['size']) == size:
             return
         try:
-            # its metadata has the ETag, so left there it would pass for a good copy
+            # if this is refused, the next run sees the size is wrong and replaces it
             self.storage.delete(stored_file['id'])
         except Exception as e:  # noqa: BLE001 - the credentials may not be allowed to delete
             self.logger.warning(f"Could not remove the incomplete copy {stored_file['name']}: {e}")
