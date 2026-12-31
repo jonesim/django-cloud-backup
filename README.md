@@ -798,6 +798,34 @@ other backup button, require a superuser. Note that on an S3-compatible
 destination with client-side encryption enabled, listing the checksums costs one
 metadata request per file, so the page can be slow to load for very large trees.
 
+### Restoring a local media folder
+
+For `BACKUP_DIRS = [(MEDIA_ROOT, 'media')]`, run `python manage.py shell`
+with the settings for the backup you want to read. Restore to a fresh folder
+first so you can inspect the files before copying anything into `MEDIA_ROOT`.
+
+```python
+from tempfile import mkdtemp
+
+from cloud_backup.backup import Backup
+
+destination = mkdtemp(prefix='media-restore-')
+Backup().get_file_backup().restore_folder('media', destination)
+print(destination)
+```
+
+The first argument is the destination name from `BACKUP_DIRS`. The files
+appear under `media/` inside the printed directory. For a named backup
+configuration, use `Backup(config='my-config')`. Keep the matching encryption
+key configured for encrypted backups. The `restore_db` command only handles
+the database.
+
+Older Google Drive backups may repeat the source path in the file name.
+The restore uses the folder hierarchy and the final file name, so
+`media/photos/cat.jpg` in the `photos` folder becomes `media/photos/cat.jpg`
+in the restored tree. If legacy names collide, inspect the numbered copies
+(for example `cat (2).jpg`) before choosing which to keep.
+
 ## Configure Azure folder backups
 
 Media that django-storages keeps in Azure Blob Storage has no local directory for
