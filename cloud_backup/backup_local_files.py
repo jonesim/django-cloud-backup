@@ -1,3 +1,4 @@
+import ntpath
 import os
 
 from .base_backup import BaseBackup, CHANGED_HISTORY, CHANGED_PROTECT
@@ -112,8 +113,25 @@ class BackupLocal(BaseBackup):
 
     def restore_folder(self, folder_name, destination_root):
         folder = self.storage.get_folder(folder_name, parent=self.base_backup_dir)
+        legacy_files = set()
         for path, stored_file in self.storage.walk(folder):
             local_folder = os.path.join(destination_root, folder_name, path)
             os.makedirs(local_folder, exist_ok=True)
+            # Older Drive backups also put the source path in the file name.
+            # The folder tree already supplies it, even when restoring on another OS.
+            name = ntpath.basename(stored_file['name'])
+            if name != stored_file['name'] or os.path.join(local_folder, name).casefold() in legacy_files:
+                if not name or name in ('.', '..'):
+                    raise ValueError(f"Missing file name in {stored_file['name']!r}")
+                # Relative and absolute names for the same photo can coexist on Drive.
+                # Keep both copies regardless of the order returned by walk().
+                stem, suffix = os.path.splitext(name)
+                number = 1
+                while os.path.lexists(os.path.join(local_folder, name)):
+                    number += 1
+                    name = f'{stem} ({number}){suffix}'
+                # Check case variants too, but let the filesystem decide whether they collide.
+                legacy_files.add(os.path.join(local_folder, name).casefold())
+                stored_file = dict(stored_file, name=name)
             local_name = self.storage.download(stored_file, local_folder=local_folder)
             decrypt_in_place(os.path.join(local_folder, local_name), self.encryption_key)
